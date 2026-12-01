@@ -113,7 +113,9 @@ switch (result) {
 | `errorFromJson` / `errorDecoders` | Client-wide fallback error decoders by status code. |
 | `onRequest` / `onResponse` / `onError` | Sequential lifecycle hooks (throwing hooks become `UnexpectedClientError`). |
 
-Call `client.close()` when disposing a client that owns its default `IoHttpTransport`. Returning a `RawHttpResponse` from `onResponse` replaces the active response (useful for single-flight 401 token refresh using `context.extra`).
+Call `client.close()` when disposing a client that owns its default `IoHttpTransport`. Returning a `RawHttpResponse` from `onResponse` (for example via `context.retry()` after updating headers) replaces the active response while preserving `CancelToken`, timeouts, and `NetworkError` classification.
+
+For binary downloads on generated `Paths` operations whose OpenAPI spec omits a binary response schema, use `client.sendBytes(operation)` to decode `2xx` responses as `Uint8List` while retaining typed parameters and error decoding `E`.
 
 ## Cancellation & testing
 

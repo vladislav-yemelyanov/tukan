@@ -35,6 +35,7 @@ Object? unwrapJsonEncodable(Object? value) {
       value is List<Object?> ||
       value is Map<Object?, Object?> ||
       value is MultipartFile ||
+      value is MultipartFileRecord ||
       value is MultipartBody) {
     return value;
   }

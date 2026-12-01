@@ -25,6 +25,17 @@ final class HeadersContext {
 }
 
 typedef HeadersProvider = FutureOr<Object?> Function(HeadersContext context);
+typedef RetryRequestHandler = Future<RawHttpResponse> Function(
+  RequestContext context, {
+  CancelToken? cancelToken,
+});
+
+final class _RetryTransportException implements Exception {
+  final Object cause;
+  final StackTrace stackTrace;
+
+  const _RetryTransportException(this.cause, this.stackTrace);
+}
 
 final class RequestContext {
   final HttpMethod method;
@@ -32,10 +43,12 @@ final class RequestContext {
   Uri uri;
   final HttpHeadersMap headers;
   Uint8List? body;
+  final CancelToken? cancelToken;
   final Map<String, Object?> extra;
   bool? followRedirects;
   int? maxRedirects;
   bool? persistentConnection;
+  final RetryRequestHandler? _retry;
 
   RequestContext({
     required this.method,
@@ -43,11 +56,24 @@ final class RequestContext {
     required this.uri,
     required this.headers,
     this.body,
+    this.cancelToken,
     Map<String, Object?>? extra,
     this.followRedirects,
     this.maxRedirects,
     this.persistentConnection,
-  }) : extra = extra ?? <String, Object?>{};
+    RetryRequestHandler? retry,
+  })  : extra = extra ?? <String, Object?>{},
+        _retry = retry;
+
+  /// Re-sends this request through the owning [TukanClient] transport using the current
+  /// mutable [uri], [headers], [body], [extra], and active cancellation/timeout signal.
+  Future<RawHttpResponse> retry({CancelToken? cancelToken}) {
+    final RetryRequestHandler? handler = _retry;
+    if (handler == null) {
+      throw StateError('RequestContext.retry() requires an active TukanClient request.');
+    }
+    return handler(this, cancelToken: cancelToken);
+  }
 }
 
 typedef OnRequestHook = FutureOr<void> Function(RequestContext context);
@@ -366,6 +392,57 @@ final class TukanClient {
     int? maxRedirects,
     bool? persistentConnection,
     Map<String, Object?>? extra,
+  }) =>
+      _sendOperation<T, T, E>(
+        operation,
+        decode: operation.decodeResponse,
+        headers: headers,
+        cookie: cookie,
+        timeout: timeout,
+        cancelToken: cancelToken,
+        followRedirects: followRedirects,
+        maxRedirects: maxRedirects,
+        persistentConnection: persistentConnection,
+        extra: extra,
+      );
+
+  /// Executes a generated [TukanOperation] and decodes the 2xx response payload as [Uint8List],
+  /// preserving the operation's typed route, query, headers, body, and error decoders [E].
+  Future<ApiResult<Uint8List, E>> sendBytes<T, E>(
+    TukanOperation<T, E> operation, {
+    Object? headers,
+    Object? cookie,
+    Duration? timeout,
+    CancelToken? cancelToken,
+    bool? followRedirects,
+    int? maxRedirects,
+    bool? persistentConnection,
+    Map<String, Object?>? extra,
+  }) =>
+      _sendOperation<Uint8List, T, E>(
+        operation,
+        decode: (Object? data) => data == null ? Uint8List(0) : Decoders.bytes(data),
+        headers: headers,
+        cookie: cookie,
+        timeout: timeout,
+        cancelToken: cancelToken,
+        followRedirects: followRedirects,
+        maxRedirects: maxRedirects,
+        persistentConnection: persistentConnection,
+        extra: extra,
+      );
+
+  Future<ApiResult<R, E>> _sendOperation<R, T, E>(
+    TukanOperation<T, E> operation, {
+    required ResponseDecoder<R> decode,
+    Object? headers,
+    Object? cookie,
+    Duration? timeout,
+    CancelToken? cancelToken,
+    bool? followRedirects,
+    int? maxRedirects,
+    bool? persistentConnection,
+    Map<String, Object?>? extra,
   }) async {
     final HttpMethod? method = _parseHttpMethod(operation.method);
     if (method == null) {
@@ -381,7 +458,7 @@ final class TukanClient {
         uri: Uri.tryParse(operation.path) ?? Uri(),
         headers: HttpHeadersMap(),
       );
-      return ApiFailure<T, E>(await _notifyErrorHooks<E>(fallbackContext, buildError));
+      return ApiFailure<R, E>(await _notifyErrorHooks<E>(fallbackContext, buildError));
     }
 
     final Object? mergedHeaders;
@@ -402,7 +479,7 @@ final class TukanClient {
         uri: Uri.tryParse(operation.path) ?? Uri(),
         headers: HttpHeadersMap(),
       );
-      return ApiFailure<T, E>(await _notifyErrorHooks<E>(fallbackContext, buildError));
+      return ApiFailure<R, E>(await _notifyErrorHooks<E>(fallbackContext, buildError));
     }
 
     final Map<int, ResponseDecoder<E>> errorDecoders = <int, ResponseDecoder<E>>{};
@@ -413,7 +490,7 @@ final class TukanClient {
       }
     }
 
-    return _execute<T, E>(
+    return _execute<R, E>(
       method,
       operation.path,
       pathParams: operation.pathParams,
@@ -422,7 +499,7 @@ final class TukanClient {
       cookie: mergedCookies,
       body: operation.body,
       contentType: operation.contentType,
-      decode: operation.decodeResponse,
+      decode: decode,
       errorDecoders: errorDecoders.isEmpty ? null : errorDecoders,
       defaultErrorDecoder: operation.defaultErrorDecoder,
       timeout: timeout,
@@ -856,16 +933,41 @@ final class TukanClient {
         resolvedHeaders.hasRequestContentType,
       );
 
+      Future<RawHttpResponse> sendRetry(
+        RequestContext retryContext, {
+        CancelToken? cancelToken,
+      }) async {
+        final CancelToken? effectiveToken = cancelToken ?? signal.token;
+        final RawHttpRequest retryRequest = RawHttpRequest(
+          method: retryContext.method,
+          uri: retryContext.uri,
+          headers: retryContext.headers,
+          body: retryContext.body,
+          cancelToken: effectiveToken,
+          followRedirects: retryContext.followRedirects,
+          maxRedirects: retryContext.maxRedirects,
+          persistentConnection: retryContext.persistentConnection,
+          extra: retryContext.extra,
+        );
+        try {
+          return await _sendWithCancellation(retryRequest, effectiveToken);
+        } catch (err, st) {
+          throw _RetryTransportException(err, st);
+        }
+      }
+
       context = RequestContext(
         method: method,
         path: path,
         uri: uri,
         headers: resolvedHeaders.headers,
         body: serializedBody,
+        cancelToken: signal.token,
         extra: extra == null ? <String, Object?>{} : Map<String, Object?>.of(extra),
         followRedirects: followRedirects,
         maxRedirects: maxRedirects,
         persistentConnection: persistentConnection,
+        retry: sendRetry,
       );
 
       stage = ClientErrorStage.hook;
@@ -980,21 +1082,26 @@ final class TukanClient {
 
       return ApiSuccess<T, E>(decoded.value as T, finalResponse);
     } catch (thrown, stackTrace) {
+      final bool isRetryTransport = thrown is _RetryTransportException;
+      final Object effectiveThrown = isRetryTransport ? thrown.cause : thrown;
+      final StackTrace effectiveStack = isRetryTransport ? thrown.stackTrace : stackTrace;
       final ApiError<E> apiError = _classifyThrown<E>(
-        thrown,
-        stackTrace,
-        response: response,
+        effectiveThrown,
+        effectiveStack,
+        response: isRetryTransport ? null : response,
         stage: stage,
-        inTransport: inTransport,
+        inTransport: inTransport || isRetryTransport,
         timeout: effectiveTimeout,
       );
-      final RawHttpResponse? errorResponse = apiError.response ?? response;
+      final RawHttpResponse? errorResponse =
+          isRetryTransport ? null : (apiError.response ?? response);
       final RequestContext fallbackContext = context ??
           RequestContext(
             method: method,
             path: path,
             uri: Uri.tryParse(path) ?? Uri(),
             headers: HttpHeadersMap(),
+            cancelToken: signal.token,
           );
       final ApiError<E> finalError = await _notifyErrorHooks<E>(fallbackContext, apiError);
       return ApiFailure<T, E>(finalError, errorResponse);

@@ -40,6 +40,10 @@ final class IoHttpTransport implements HttpTransport {
 
     final HttpClientRequest ioRequest =
         await _client.openUrl(request.method.wireName, request.uri);
+    if (cancelToken != null && cancelToken.isCancelled) {
+      ioRequest.abort(_cancellationCause(cancelToken.reason));
+      throw _cancellationCause(cancelToken.reason);
+    }
     ioRequest.followRedirects = request.followRedirects ?? followRedirects;
     ioRequest.maxRedirects = request.maxRedirects ?? maxRedirects;
     ioRequest.persistentConnection = request.persistentConnection ?? persistentConnection;

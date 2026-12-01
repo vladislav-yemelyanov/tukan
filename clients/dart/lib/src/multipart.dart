@@ -4,6 +4,13 @@ import 'dart:typed_data';
 
 import 'serialization.dart';
 
+/// Structural Dart 3 record accepted alongside [MultipartFile] for zero-import callers.
+typedef MultipartFileRecord = ({
+  List<int> bytes,
+  String? filename,
+  String? contentType,
+});
+
 /// Binary file payload for `multipart/form-data` requests.
 final class MultipartFile {
   final Uint8List bytes;
@@ -82,6 +89,20 @@ void _appendMultipartEntry(BytesBuilder builder, String boundary, String name, O
     _writeAscii(builder, 'Content-Type: ${value.contentType ?? 'application/octet-stream'}\r\n\r\n');
     builder.add(value.bytes);
     _writeAscii(builder, '\r\n');
+    return;
+  }
+
+  if (value is MultipartFileRecord) {
+    _appendMultipartEntry(
+      builder,
+      boundary,
+      name,
+      MultipartFile.fromBytes(
+        value.bytes,
+        filename: value.filename,
+        contentType: value.contentType,
+      ),
+    );
     return;
   }
 

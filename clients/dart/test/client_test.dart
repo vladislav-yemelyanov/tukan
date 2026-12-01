@@ -2092,5 +2092,250 @@ Future<void> main() async {
     passed++;
   }
 
+  // 23. RequestContext.retry(), CancelToken propagation, NetworkError on retry, sendBytes(), MultipartFileRecord, and IoHttpTransport openUrl cancel race.
+  {
+    // 23a. RequestContext.retry() replays via internal client transport, carries active cancelToken, and classifies SocketException as NetworkError.
+    var retryAttempts = 0;
+    var throwOnRetry = false;
+    CancelToken? observedContextToken;
+    final TukanClient contextRetryClient = TukanClient(
+      TukanClientConfig(
+        baseUrl: 'https://api.example.test',
+        transport: HttpTransport.fromHandler((RawHttpRequest req) {
+          retryAttempts++;
+          if (retryAttempts == 1) {
+            return RawHttpResponse.empty(statusCode: 401, reasonPhrase: 'Unauthorized');
+          }
+          if (throwOnRetry) {
+            throw const SocketException('retry socket drop');
+          }
+          if (req.headers.get('authorization') == 'Bearer fresh') {
+            return RawHttpResponse.json(<String, dynamic>{'id': 'u-r', 'name': 'Retried'});
+          }
+          return RawHttpResponse.empty(statusCode: 401, reasonPhrase: 'Unauthorized');
+        }),
+        onResponse: <OnResponseHook>[
+          (RequestContext ctx, RawHttpResponse res) async {
+            observedContextToken = ctx.cancelToken;
+            if (res.statusCode == 401 && ctx.extra['_retried'] != true) {
+              ctx.extra['_retried'] = true;
+              ctx.headers.set('Authorization', 'Bearer fresh');
+              return await ctx.retry();
+            }
+            return null;
+          },
+        ],
+      ),
+    );
+
+    final CancelToken activeToken = CancelToken();
+    final ApiResult<UserModel?, ProblemDetails> okRetry = await contextRetryClient.send(
+      Paths.users.byId('u-r').get.headers(xRequestId: 'req-retry').request,
+      cancelToken: activeToken,
+    );
+    expectTrue(okRetry.isOk, 'ctx.retry() succeeds via internal transport');
+    expectEqual(okRetry.data?.name, 'Retried', 'ctx.retry() decodes replacement response');
+    expectEqual(observedContextToken, activeToken, 'RequestContext exposes active cancelToken');
+
+    retryAttempts = 0;
+    throwOnRetry = true;
+    final ApiResult<UserModel?, ProblemDetails> netRetry = await contextRetryClient.send(
+      Paths.users.byId('u-r').get.headers(xRequestId: 'req-retry-net').request,
+    );
+    expectTrue(
+      netRetry.error is NetworkError<ProblemDetails>,
+      'SocketException during ctx.retry() classifies as NetworkError',
+    );
+    expectEqual(netRetry.response, null, 'failed ctx.retry() does not leak stale 401 response');
+
+    // 23b. ctx.retry() inherits active CancelToken / timeout cancellation.
+    final CancelToken delayedCancel = CancelToken();
+    final TukanClient cancelRetryClient = TukanClient(
+      TukanClientConfig(
+        baseUrl: 'https://api.example.test',
+        transport: HttpTransport.fromHandler((RawHttpRequest req) async {
+          if (req.headers.get('authorization') != 'Bearer fresh') {
+            return RawHttpResponse.empty(statusCode: 401, reasonPhrase: 'Unauthorized');
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          return RawHttpResponse.json(<String, dynamic>{'id': 'u-c', 'name': 'Late'});
+        }),
+        onResponse: <OnResponseHook>[
+          (RequestContext ctx, RawHttpResponse res) async {
+            if (res.statusCode == 401 && ctx.extra['_retried'] != true) {
+              ctx.extra['_retried'] = true;
+              ctx.headers.set('Authorization', 'Bearer fresh');
+              delayedCancel.cancel('aborted before retry');
+              return await ctx.retry();
+            }
+            return null;
+          },
+        ],
+      ),
+    );
+    final ApiResult<UserModel?, ProblemDetails> cancelledRetry = await cancelRetryClient.send(
+      Paths.users.byId('u-c').get.headers(xRequestId: 'req-cancel').request,
+      cancelToken: delayedCancel,
+    );
+    expectTrue(
+      cancelledRetry.error is CancelledError<ProblemDetails> &&
+          (cancelledRetry.error as CancelledError<ProblemDetails>).reason == 'aborted before retry',
+      'ctx.retry() respects active CancelToken',
+    );
+
+    // 23c. TukanClient.sendBytes() downloads binary payloads from generated Paths operations while preserving E.
+    var binaryMode = 'pdf';
+    final TukanClient bytesClient = TukanClient(
+      TukanClientConfig(
+        baseUrl: 'https://api.example.test',
+        transport: HttpTransport.fromHandler((RawHttpRequest req) {
+          expectEqual(req.uri.path, '/users/u-bin', 'sendBytes preserves path');
+          expectEqual(req.uri.queryParameters['limit'], '5', 'sendBytes preserves query');
+          switch (binaryMode) {
+            case 'pdf':
+              return RawHttpResponse(
+                statusCode: 200,
+                headers: HttpHeadersMap(const <String, String>{'content-type': 'application/pdf'}),
+                bodyBytes: Uint8List.fromList(<int>[0x25, 0x50, 0x44, 0x46]),
+              );
+            case 'empty':
+              return RawHttpResponse.empty(statusCode: 204);
+            case '400':
+              return RawHttpResponse.json(
+                <String, dynamic>{'title': 'Bad', 'detail': 'Missing', 'status': 400},
+                statusCode: 400,
+              );
+            default:
+              return RawHttpResponse.json(
+                <String, dynamic>{'code': 2804, 'message': 'Generating'},
+                statusCode: 409,
+              );
+          }
+        }),
+      ),
+    );
+
+    final ApiResult<Uint8List, ProblemDetails> pdfRes = await bytesClient.sendBytes(
+      Paths.users.byId('u-bin').get.headers(xRequestId: 'req-bin').query(limit: 5).request,
+    );
+    expectTrue(pdfRes.isOk, 'sendBytes succeeds for application/pdf');
+    expectDeepEqual(pdfRes.data, <int>[0x25, 0x50, 0x44, 0x46], 'sendBytes returns PDF bytes');
+
+    binaryMode = 'empty';
+    final ApiResult<Uint8List, ProblemDetails> emptyRes = await bytesClient.sendBytes(
+      Paths.users.byId('u-bin').get.headers(xRequestId: 'req-empty').query(limit: 5).request,
+    );
+    expectTrue(emptyRes.isOk, 'sendBytes succeeds on 204');
+    expectEqual(emptyRes.data?.length, 0, 'sendBytes returns empty Uint8List on 204');
+
+    binaryMode = '400';
+    final ApiResult<Uint8List, ProblemDetails> badRes = await bytesClient.sendBytes(
+      Paths.users.byId('u-bin').get.headers(xRequestId: 'req-400').query(limit: 5).request,
+    );
+    expectTrue(badRes.error is ApiResponseError<ProblemDetails>, 'sendBytes decodes typed error E');
+    expectEqual(badRes.error?.body?.title, 'Bad', 'sendBytes preserves ProblemDetails body');
+
+    binaryMode = '409';
+    final ApiResult<Uint8List, ProblemDetails> pendingRes = await bytesClient.sendBytes(
+      Paths.users.byId('u-bin').get.headers(xRequestId: 'req-409').query(limit: 5).request,
+    );
+    expectTrue(
+      pendingRes.error is UnexpectedHttpError<ProblemDetails>,
+      'sendBytes maps undeclared JSON error to UnexpectedHttpError',
+    );
+    expectEqual(
+      (pendingRes.error?.rawBody as Map<String, dynamic>?)?['code'],
+      2804,
+      'sendBytes preserves rawBody on undeclared error',
+    );
+
+    // 23d. MultipartBody supports zero-import MultipartFileRecord tuples.
+    String? recordMultipartText;
+    final TukanClient recordClient = TukanClient(
+      TukanClientConfig(
+        baseUrl: 'https://api.example.test',
+        transport: HttpTransport.fromHandler((RawHttpRequest req) {
+          recordMultipartText = utf8.decode(req.body!);
+          return RawHttpResponse.empty(statusCode: 204);
+        }),
+      ),
+    );
+    final MultipartFileRecord fileRecord = (
+      bytes: utf8.encode('pdf-data'),
+      filename: 'statement.pdf',
+      contentType: 'application/pdf',
+    );
+    final ApiResult<void, Object?> recMultipartRes = await recordClient.post<void>(
+      '/upload-record',
+      body: MultipartBody(<String, Object?>{'file': fileRecord}),
+    );
+    expectTrue(recMultipartRes.isOk, 'MultipartFileRecord upload succeeds');
+    expectTrue(
+      recordMultipartText!.contains('name="file"; filename="statement.pdf"') &&
+          recordMultipartText!.contains('Content-Type: application/pdf') &&
+          recordMultipartText!.contains('pdf-data'),
+      'MultipartFileRecord emits filename, MIME, and payload bytes',
+    );
+
+    // 23e. IoHttpTransport aborts request when CancelToken fires during openUrl().
+    final CancelToken openUrlToken = CancelToken();
+    final _StubHttpClientRequest stubIoReq = _StubHttpClientRequest();
+    final _StubHttpClient stubIoClient = _StubHttpClient(
+      onOpenUrl: () async {
+        openUrlToken.cancel('cancelled during openUrl');
+        return stubIoReq;
+      },
+    );
+    final IoHttpTransport raceTransport = IoHttpTransport(httpClient: stubIoClient);
+    Object? raceThrown;
+    try {
+      await raceTransport.send(
+        RawHttpRequest(
+          method: HttpMethod.post,
+          uri: Uri.parse('https://api.example.test/pay'),
+          headers: HttpHeadersMap(),
+          cancelToken: openUrlToken,
+        ),
+      );
+    } catch (err) {
+      raceThrown = err;
+    }
+    expectTrue(raceThrown is ApiCancelledException, 'IoHttpTransport throws ApiCancelledException after openUrl cancel');
+    expectTrue(stubIoReq.aborted, 'IoHttpTransport calls ioRequest.abort() when cancelled during openUrl');
+    expectEqual(stubIoReq.closed, false, 'IoHttpTransport never calls ioRequest.close() after openUrl cancel');
+    passed++;
+  }
+
   print('client-dart tests passed ($passed cases)');
+}
+
+final class _StubHttpClient implements HttpClient {
+  final Future<HttpClientRequest> Function() onOpenUrl;
+
+  _StubHttpClient({required this.onOpenUrl});
+
+  @override
+  Future<HttpClientRequest> openUrl(String method, Uri url) => onOpenUrl();
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+final class _StubHttpClientRequest implements HttpClientRequest {
+  bool aborted = false;
+  bool closed = false;
+
+  @override
+  void abort([Object? exception, StackTrace? stackTrace]) {
+    aborted = true;
+  }
+
+  @override
+  Future<HttpClientResponse> close() {
+    closed = true;
+    throw StateError('close() should not be called after abort');
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

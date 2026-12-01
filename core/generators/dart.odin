@@ -312,6 +312,7 @@ generate_dart :: proc(document: ^ir.Document, output_path := "spec.dart", issues
 	defer strings.builder_destroy(&builder)
 
 	fmt.sbprintln(&builder, "// Generated from OpenAPI schemas; defaults not applied.")
+	fmt.sbprintln(&builder, "// ignore_for_file: unnecessary_this, no_leading_underscores_for_local_identifiers, non_constant_identifier_names")
 	fmt.sbprintln(&builder)
 
 	fmt.sbprintln(&builder, "// ignore: unused_element")

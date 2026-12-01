@@ -86,7 +86,8 @@ dart_generates_classes_and_enum_values :: proc(t: ^testing.T) {
 	if !testing.expect(t, read_err == nil, "Dart file should be readable") { return }
 	text := string(output)
 
-	for expected in ([9]string{
+	for expected in ([10]string{
+		"// ignore_for_file: unnecessary_this, no_leading_underscores_for_local_identifiers, non_constant_identifier_names",
 		"class Project {", "final String name;", "final int? count;",
 		"final List<int> file;", "required this.name,", "this.count,", "value0(1),",
 		"copyWith(", "operator ==",
